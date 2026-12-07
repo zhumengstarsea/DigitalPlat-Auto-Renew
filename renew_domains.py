@@ -717,6 +717,8 @@ def describe_remaining(view):
         return None
     if view.days_remaining < 0:
         return f"已过期 {-view.days_remaining} 天"
+    if view.days_remaining == 0:
+        return "今天到期"
     return f"剩余 {view.days_remaining} 天"
 
 
@@ -1017,28 +1019,24 @@ def renew_one(client, view, api_key, config, today):
                         break
             except ApiError as exc:
                 warn(f"{view.label}: 续期后复核到期时间失败（{exc}）")
-        if new_expiry and new_expiry != view.expires_on:
+        if new_expiry and (view.expires_on is None or new_expiry > view.expires_on):
             return RenewOutcome(
                 f"✅ {view.label}: 续期成功（{view.expires_on or '未知'} → {new_expiry}）",
                 False, new_expiry=new_expiry,
             )
         if new_expiry:
             return RenewOutcome(
-                f"⚠️ {view.label}: 接口返回成功，但到期时间未变化（仍为 {new_expiry}），请人工核查",
-                False, new_expiry=new_expiry,
+                f"⚠️ {view.label}: 接口返回成功，但到期时间未延长（返回 {new_expiry}），请人工核查",
+                True,
             )
-        return RenewOutcome(f"✅ {view.label}: 续期成功（接口未返回新到期时间，建议人工确认）", False)
+        return RenewOutcome(f"⚠️ {view.label}: 接口返回成功，但无法核实新到期时间，请人工核查", True)
 
     detail = describe_error(payload)
+    code, _, _ = error_parts(payload)
+    if str(code or "").lower() == "registered_domain_not_found":
+        return RenewOutcome(f"❌ {view.label}: 注册商 API 无法续期，请在 DigitalPlat 控制台核查（{detail}）", True)
     if is_benign(payload):
-        code, _, _ = error_parts(payload)
-        if str(code or "").lower() == "registered_domain_not_found":
-            reason = ("平台自营子域名，不通过注册商接口续期"
-                      if view.platform_operated
-                      else "非注册商域名，不通过注册商接口续期")
-        else:
-            reason = "无需续期或尚未进入续期窗口"
-        return RenewOutcome(f"⏭️ {view.label}: {reason}（{detail}）", False, benign=True)
+        return RenewOutcome(f"⏭️ {view.label}: 无需续期或尚未进入续期窗口（{detail}）", False, benign=True)
     return RenewOutcome(f"❌ {view.label}: 续期失败（{detail}）", True)
 
 
@@ -1051,6 +1049,7 @@ def run(config, client, notifier, started_at=None, today=None):
     renewal_lines: List[str] = []
     expiry_lines: List[DomainView] = []
     has_failure = False
+    has_renewal_result = False
 
     for index, api_key in enumerate(config.api_keys, start=1):
         try:
@@ -1124,6 +1123,7 @@ def run(config, client, notifier, started_at=None, today=None):
                 continue
 
             outcome = renew_one(client, view, api_key, config, today)
+            has_renewal_result = has_renewal_result or not outcome.benign
             renewal_lines.append(outcome.line + status_note(view))
             has_failure = has_failure or outcome.failed
             if outcome.failed:
@@ -1139,7 +1139,13 @@ def run(config, client, notifier, started_at=None, today=None):
     write_step_summary(build_summary_markdown(config, started_at, accounts, renewal_lines,
                                               expiry_lines, has_failure, config.dry_run))
 
-    pushed = notifier.send(message)
+    has_expired_domain = any(
+        (view.days_remaining is not None and view.days_remaining <= 0)
+        or str(view.status or "").strip().lower() == "expired"
+        for view in expiry_lines
+    )
+    send_notification = not config.dry_run and (has_renewal_result or has_expired_domain)
+    pushed = notifier.send(message) if send_notification else True
     return 0 if (not has_failure and pushed) else 1
 
 
@@ -1168,7 +1174,6 @@ def main(argv=None):
                    "请在仓库 Settings -> Secrets and variables -> Actions 中配置后重试。")
         print(message, file=sys.stderr)
         gh_annotation("error", message)
-        notifier.send(message)
         return 1
 
     client = DigitalPlatClient(config)
@@ -1188,9 +1193,4 @@ if __name__ == "__main__":
         configure_streams()
         detail = traceback.format_exc()
         print(redact(detail), file=sys.stderr)
-        try:
-            build_notifier(Config.from_env()).send(
-                f"⚠️ 续期脚本异常中断，本次续期未完成\n\n{redact(detail[-1500:])}")
-        except Exception:  # noqa: BLE001
-            pass
         sys.exit(1)
