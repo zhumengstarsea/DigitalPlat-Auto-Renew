@@ -1,0 +1,74 @@
+name: DigitalPlat-Auto-Renew
+
+# 每月 1 日自动检查并续期 DigitalPlat 域名，结果写入 Actions 日志 / Summary，
+# 并可通过 Telegram、PushPlus 推送。
+on:
+  schedule:
+    # 每月 1 日 UTC 11:23，即北京时间 19:23
+    - cron: '23 11 1 * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '只检查不续期（dry-run）'
+        type: boolean
+        default: true
+
+# 同一时间只跑一个，避免手动触发与定时任务撞车导致重复续期
+concurrency:
+  group: digitalplat-auto-renew
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  renew:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Check API key
+        id: check_env
+        env:
+          DIGITALPLAT_API_KEY: ${{ secrets.DIGITALPLAT_API_KEY }}
+        run: |
+          if [ -z "$DIGITALPLAT_API_KEY" ]; then
+            if [ "${{ github.event_name }}" = "schedule" ]; then
+              echo "::warning::未配置 DIGITALPLAT_API_KEY，跳过本次定时任务。请在 Settings -> Secrets and variables -> Actions 中添加。"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::error::缺少 DIGITALPLAT_API_KEY。请在 Settings -> Secrets and variables -> Actions 中添加。"
+            exit 1
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: Run renew script
+        if: steps.check_env.outputs.skip != 'true'
+        env:
+          # Secrets（敏感，日志中会自动脱敏）
+          DIGITALPLAT_API_KEY: ${{ secrets.DIGITALPLAT_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          PUSHPLUS_TOPIC: ${{ secrets.PUSHPLUS_TOPIC }}
+          # Variables（可选，非敏感；不配则用脚本默认值）
+          DIGITALPLAT_THRESHOLD_DAYS: ${{ vars.DIGITALPLAT_THRESHOLD_DAYS }}
+          DIGITALPLAT_RENEWAL_YEARS: ${{ vars.DIGITALPLAT_RENEWAL_YEARS }}
+          DIGITALPLAT_PAYMENT_METHOD: ${{ vars.DIGITALPLAT_PAYMENT_METHOD }}
+          DIGITALPLAT_MIN_INTERVAL: ${{ vars.DIGITALPLAT_MIN_INTERVAL }}
+          DIGITALPLAT_TZ_OFFSET: ${{ vars.DIGITALPLAT_TZ_OFFSET }}
+          DIGITALPLAT_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+        run: python renew_domains.py --only zhumengstarsea.dpdns.org --report-only zhumengstarsea.qd.je
